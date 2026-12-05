@@ -1,5 +1,10 @@
 # WireGuard to Proxy
 
+[![CI](https://github.com/giannbentley2369-gif/WireguardToProxy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/giannbentley2369-gif/WireguardToProxy/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![sing-box 1.14](https://img.shields.io/badge/sing--box-1.14.x-222222)](Dockerfile)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 A self-hosted WebUI that turns WireGuard `.conf` files into local proxies. Every config becomes one
 **userspace** WireGuard tunnel (sing-box with its gVisor network stack) plus one authenticated
 **SOCKS5 + HTTP** listener on `127.0.0.1`, so any application on the machine can use it.

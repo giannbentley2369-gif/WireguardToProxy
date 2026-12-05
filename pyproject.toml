@@ -20,6 +20,10 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 
+[project.urls]
+Repository = "https://github.com/giannbentley2369-gif/WireguardToProxy"
+Issues = "https://github.com/giannbentley2369-gif/WireguardToProxy/issues"
+
 [project.scripts]
 wgproxy = "wgproxy.__main__:main"
 
