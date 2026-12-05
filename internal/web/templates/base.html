@@ -1,0 +1,37 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}} · WireGuard to Proxy</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css?v={{.Version}}">
+</head>
+<body data-page="{{.Page}}">
+  <header class="topbar">
+    <a class="brand" href="/"><img src="/static/favicon.svg" alt="" width="22" height="22"><span>WireGuard → Proxy</span></a>
+    {{if ne .Page "login"}}
+    <nav class="nav" aria-label="Main">
+      <a href="/" {{if eq .Page "dashboard"}}aria-current="page"{{end}}>Dashboard</a>
+      <a href="/add" {{if eq .Page "add"}}aria-current="page"{{end}}>Add configs</a>
+      <a href="/logs" {{if eq .Page "logs"}}aria-current="page"{{end}}>Engine &amp; logs</a>
+      <a href="/settings" {{if eq .Page "settings"}}aria-current="page"{{end}}>Settings</a>
+    </nav>
+    <div class="pills">
+      <span class="pill pill-idle" id="pill-engine">Engine …</span>
+      <span class="pill pill-idle" id="pill-upstream">Upstream …</span>
+      {{if .AuthEnabled}}<button type="button" class="btn small ghost" id="logout">Log out</button>{{end}}
+    </div>
+    {{end}}
+  </header>
+  <div id="banner" class="banner" role="status" hidden></div>
+  <main class="container">
+    {{template "content" .}}
+  </main>
+  <footer class="footer">
+    WireGuard to Proxy {{.Version}} · <span id="engine-version">wireguard-go + gVisor (on-demand)</span> · every listener is bound to {{.ListenHost}}
+  </footer>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <script type="module" src="/static/{{.Page}}.js?v={{.Version}}"></script>
+</body>
+</html>{{end}}

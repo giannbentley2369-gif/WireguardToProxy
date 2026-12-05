@@ -2,8 +2,6 @@ services:
   wireguard-to-proxy:
     build:
       context: .
-      args:
-        SING_BOX_VERSION: "1.14.4"
     image: wireguard-to-proxy:latest
     container_name: wireguard-to-proxy
     # Host networking: the WebUI and every proxy bind WGPROXY_LISTEN_HOST (127.0.0.1 by default) of
@@ -11,7 +9,7 @@ services:
     network_mode: host
     restart: unless-stopped
     init: true
-    stop_grace_period: 30s
+    stop_grace_period: 15s
     # Override any of these in a .env file next to this file (see README, "VPS deployment").
     environment:
       PUID: ${PUID:-1000}
@@ -22,7 +20,9 @@ services:
       # Host/IP written into exported proxy URLs; empty = derived automatically.
       WGPROXY_PUBLIC_HOST: ${WGPROXY_PUBLIC_HOST:-}
       # Extra host names/IPs the WebUI may be opened with (Host header allowlist).
-      WGPROXY_ALLOWED_HOSTS: ${WGPROXY_ALLOWED_HOSTS:-194.36.188.178,localhost,127.0.0.1}
+      WGPROXY_ALLOWED_HOSTS: ${WGPROXY_ALLOWED_HOSTS:-localhost,127.0.0.1}
+      # Optional comma-separated domains bypassed directly without entering the tunnel.
+      WGPROXY_DIRECT_DOMAINS: ${WGPROXY_DIRECT_DOMAINS:-}
       # WebUI login; an empty password keeps the optional password from the Settings page.
       WGPROXY_WEBUI_USERNAME: ${WGPROXY_WEBUI_USERNAME:-admin}
       WGPROXY_WEBUI_PASSWORD: ${WGPROXY_WEBUI_PASSWORD:-}
@@ -33,7 +33,7 @@ services:
       - /tmp
     # Userspace only: no NET_ADMIN, no TUN device, no routing or firewall changes.
     # These capabilities are used solely by the entrypoint to fix ./data ownership before it
-    # drops root; the WebUI and sing-box run unprivileged as PUID:PGID.
+    # drops root; wgproxy runs unprivileged as PUID:PGID.
     cap_drop:
       - ALL
     cap_add:
@@ -45,10 +45,10 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "python", "-m", "wgproxy", "healthcheck"]
+      test: ["CMD", "wgproxy", "healthcheck"]
       interval: 30s
       timeout: 5s
-      start_period: 20s
+      start_period: 10s
       retries: 3
     logging:
       driver: json-file
