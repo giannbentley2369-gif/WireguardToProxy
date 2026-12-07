@@ -11,37 +11,143 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
 type dnsCacheEntry struct {
-	addrs   []netip.Addr
-	expires time.Time
+	addrs      []netip.Addr
+	expires    time.Time
+	staleUntil time.Time
 }
 
+type dnsInflightCall struct {
+	done  chan struct{}
+	addrs []netip.Addr
+	err   error
+}
+
+type globalDNSStore struct {
+	mu         sync.RWMutex
+	entries    map[string]dnsCacheEntry
+	maxEntries int
+
+	flightMu   sync.Mutex
+	inflight   map[string]*dnsInflightCall
+	refreshing map[string]struct{}
+}
+
+var sharedDNS = &globalDNSStore{
+	entries:    make(map[string]dnsCacheEntry, 256),
+	maxEntries: 4096,
+	inflight:   make(map[string]*dnsInflightCall),
+	refreshing: make(map[string]struct{}),
+}
+
+const (
+	dnsMinFreshTTL = 30 * time.Second
+	dnsMaxFreshTTL = 30 * time.Minute
+	dnsStaleGrace  = 30 * time.Minute
+)
+
+var resolverSeq atomic.Uint64
+
 type Resolver struct {
+	id       uint64
 	server   string // IP:53
+	scope    string // "public|proto|ip:53" or "local-<id>|proto|ip:53"
 	protocol string // "udp" | "tcp"
 	dial     DialFunc
+}
 
-	mu         sync.Mutex
-	cache      map[string]dnsCacheEntry
-	maxEntries int
+func isPublicGlobalResolverIP(serverIP string) bool {
+	ip, err := netip.ParseAddr(strings.TrimSpace(serverIP))
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsMulticast()
 }
 
 func NewResolver(serverIP, protocol string, dial DialFunc) *Resolver {
 	if protocol != "tcp" {
 		protocol = "udp"
 	}
-	return &Resolver{
-		server:     net.JoinHostPort(serverIP, "53"),
-		protocol:   protocol,
-		dial:       dial,
-		cache:      make(map[string]dnsCacheEntry),
-		maxEntries: 64,
+	id := resolverSeq.Add(1)
+	srv := net.JoinHostPort(serverIP, "53")
+	var scope string
+	if isPublicGlobalResolverIP(serverIP) {
+		scope = "public|" + protocol + "|" + srv
+	} else {
+		scope = fmt.Sprintf("local-%d|%s|%s", id, protocol, srv)
 	}
+	return &Resolver{
+		id:       id,
+		server:   srv,
+		scope:    scope,
+		protocol: protocol,
+		dial:     dial,
+	}
+}
+
+func cloneAddrs(in []netip.Addr) []netip.Addr {
+	out := make([]netip.Addr, len(in))
+	copy(out, in)
+	return out
+}
+
+func (g *globalDNSStore) get(key string, now time.Time) (addrs []netip.Addr, fresh bool, staleHit bool) {
+	g.mu.RLock()
+	ent, ok := g.entries[key]
+	g.mu.RUnlock()
+	if !ok {
+		return nil, false, false
+	}
+	if now.Before(ent.expires) {
+		return cloneAddrs(ent.addrs), true, false
+	}
+	if now.Before(ent.staleUntil) {
+		return cloneAddrs(ent.addrs), false, true
+	}
+	return nil, false, false
+}
+
+func (g *globalDNSStore) put(key string, addrs []netip.Addr, ttlSec uint32, now time.Time) {
+	freshDur := time.Duration(ttlSec) * time.Second
+	if freshDur < dnsMinFreshTTL {
+		freshDur = dnsMinFreshTTL
+	} else if freshDur > dnsMaxFreshTTL {
+		freshDur = dnsMaxFreshTTL
+	}
+	copied := cloneAddrs(addrs)
+	ent := dnsCacheEntry{
+		addrs:      copied,
+		expires:    now.Add(freshDur),
+		staleUntil: now.Add(freshDur + dnsStaleGrace),
+	}
+
+	g.mu.Lock()
+	if _, exists := g.entries[key]; !exists && len(g.entries) >= g.maxEntries {
+		for k, v := range g.entries {
+			if !now.Before(v.staleUntil) {
+				delete(g.entries, k)
+			}
+		}
+		if len(g.entries) >= g.maxEntries {
+			evicted := 0
+			for k := range g.entries {
+				delete(g.entries, k)
+				evicted++
+				if evicted >= 64 {
+					break
+				}
+			}
+		}
+	}
+	g.entries[key] = ent
+	g.mu.Unlock()
 }
 
 // Strategy: "ipv4_only", "ipv6_only", "prefer_ipv4"
@@ -50,16 +156,82 @@ func (r *Resolver) Resolve(ctx context.Context, host, strategy string) ([]netip.
 	if addr, err := netip.ParseAddr(host); err == nil {
 		return filterByStrategy([]netip.Addr{addr}, strategy)
 	}
-	cacheKey := strategy + "|" + host
+	cacheKey := r.scope + "|" + strategy + "|" + host
 	now := time.Now()
-	r.mu.Lock()
-	if ent, ok := r.cache[cacheKey]; ok && now.Before(ent.expires) {
-		out := append([]netip.Addr{}, ent.addrs...)
-		r.mu.Unlock()
-		return out, nil
-	}
-	r.mu.Unlock()
 
+	if addrs, fresh, staleHit := sharedDNS.get(cacheKey, now); fresh {
+		return addrs, nil
+	} else if staleHit {
+		r.triggerBackgroundRefresh(cacheKey, host, strategy)
+		return addrs, nil
+	}
+
+	// Singleflight deduplication so concurrent connections to the same cold domain share 1 query.
+	sharedDNS.flightMu.Lock()
+	if call, ok := sharedDNS.inflight[cacheKey]; ok {
+		sharedDNS.flightMu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+			return cloneAddrs(call.addrs), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &dnsInflightCall{done: make(chan struct{})}
+	sharedDNS.inflight[cacheKey] = call
+	sharedDNS.flightMu.Unlock()
+
+	collected, minTTL, err := r.lookupUncached(ctx, host, strategy)
+	if err == nil && len(collected) > 0 {
+		sharedDNS.put(cacheKey, collected, minTTL, time.Now())
+	}
+
+	call.addrs = collected
+	call.err = err
+	close(call.done)
+
+	sharedDNS.flightMu.Lock()
+	delete(sharedDNS.inflight, cacheKey)
+	sharedDNS.flightMu.Unlock()
+
+	if err != nil {
+		return nil, err
+	}
+	return cloneAddrs(collected), nil
+}
+
+func (r *Resolver) triggerBackgroundRefresh(cacheKey, host, strategy string) {
+	sharedDNS.flightMu.Lock()
+	if _, busy := sharedDNS.refreshing[cacheKey]; busy {
+		sharedDNS.flightMu.Unlock()
+		return
+	}
+	if _, busy := sharedDNS.inflight[cacheKey]; busy {
+		sharedDNS.flightMu.Unlock()
+		return
+	}
+	sharedDNS.refreshing[cacheKey] = struct{}{}
+	sharedDNS.flightMu.Unlock()
+
+	go func() {
+		defer func() {
+			sharedDNS.flightMu.Lock()
+			delete(sharedDNS.refreshing, cacheKey)
+			sharedDNS.flightMu.Unlock()
+		}()
+		rctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		collected, minTTL, err := r.lookupUncached(rctx, host, strategy)
+		if err == nil && len(collected) > 0 {
+			sharedDNS.put(cacheKey, collected, minTTL, time.Now())
+		}
+	}()
+}
+
+func (r *Resolver) lookupUncached(ctx context.Context, host, strategy string) ([]netip.Addr, uint32, error) {
 	var qtypes []uint16
 	switch strategy {
 	case "ipv6_only":
@@ -71,7 +243,7 @@ func (r *Resolver) Resolve(ctx context.Context, host, strategy string) ([]netip.
 	}
 
 	var collected []netip.Addr
-	minTTL := uint32(120)
+	minTTL := uint32(300)
 	var lastErr error
 
 	for _, qt := range qtypes {
@@ -94,38 +266,11 @@ func (r *Resolver) Resolve(ctx context.Context, host, strategy string) ([]netip.
 
 	if len(collected) == 0 {
 		if lastErr != nil {
-			return nil, lastErr
+			return nil, 0, lastErr
 		}
-		return nil, fmt.Errorf("dns: no %s records found for %s", strategy, host)
+		return nil, 0, fmt.Errorf("dns: no %s records found for %s", strategy, host)
 	}
-
-	if minTTL < 15 {
-		minTTL = 15
-	} else if minTTL > 300 {
-		minTTL = 300
-	}
-
-	r.mu.Lock()
-	if len(r.cache) >= r.maxEntries {
-		for k, v := range r.cache {
-			if now.After(v.expires) {
-				delete(r.cache, k)
-			}
-		}
-		if len(r.cache) >= r.maxEntries {
-			for k := range r.cache {
-				delete(r.cache, k)
-				break
-			}
-		}
-	}
-	r.cache[cacheKey] = dnsCacheEntry{
-		addrs:   append([]netip.Addr{}, collected...),
-		expires: now.Add(time.Duration(minTTL) * time.Second),
-	}
-	r.mu.Unlock()
-
-	return collected, nil
+	return collected, minTTL, nil
 }
 
 func filterByStrategy(addrs []netip.Addr, strategy string) ([]netip.Addr, error) {
@@ -184,7 +329,7 @@ func (r *Resolver) exchangeUDP(ctx context.Context, pkt []byte, txID uint16) ([]
 	defer conn.Close()
 	deadline, ok := ctx.Deadline()
 	if !ok {
-		deadline = time.Now().Add(5 * time.Second)
+		deadline = time.Now().Add(4 * time.Second)
 	}
 	_ = conn.SetDeadline(deadline)
 
@@ -217,7 +362,7 @@ func (r *Resolver) exchangeTCP(ctx context.Context, pkt []byte) ([]byte, error) 
 	defer conn.Close()
 	deadline, ok := ctx.Deadline()
 	if !ok {
-		deadline = time.Now().Add(5 * time.Second)
+		deadline = time.Now().Add(4 * time.Second)
 	}
 	_ = conn.SetDeadline(deadline)
 

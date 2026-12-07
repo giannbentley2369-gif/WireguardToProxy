@@ -249,15 +249,8 @@ func (e *Engine) reapIdle(now time.Time) {
 	}
 	e.mu.Unlock()
 
-	reaped := 0
 	for _, tl := range list {
-		if tl.ReapIfIdle(now) {
-			reaped++
-		}
-	}
-	if reaped > 0 {
-		runtime.GC()
-		debug.FreeOSMemory()
+		_ = tl.ReapIfIdle(now)
 	}
 	e.refreshSummary()
 }

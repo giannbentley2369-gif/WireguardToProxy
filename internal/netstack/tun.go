@@ -84,18 +84,24 @@ func CreateNetTUN(localPrefixes []string, mtu int) (*NetTUN, error) {
 
 	sackOpt := tcpip.TCPSACKEnabled(true)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sackOpt)
+	cubicOpt := tcpip.CongestionControlOption("cubic")
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &cubicOpt)
+	modRcvOpt := tcpip.TCPModerateReceiveBufferOption(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &modRcvOpt)
+	delayOpt := tcpip.TCPDelayEnabled(false)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &delayOpt)
 
-	// Right-size TCP send/receive buffers so idle/active streams stay lean while sustaining high throughput.
-	rcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: 128 * 1024, Max: 1024 * 1024}
-	sndBuf := tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: 128 * 1024, Max: 1024 * 1024}
+	// Right-size TCP send/receive buffers for high-BDP transatlantic WireGuard links while auto-tuning idle streams.
+	rcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: 256 * 1024, Max: 4 * 1024 * 1024}
+	sndBuf := tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: 256 * 1024, Max: 4 * 1024 * 1024}
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)
 
 	nt := &NetTUN{
-		ep:       channel.New(256, uint32(mtu), ""),
+		ep:       channel.New(1024, uint32(mtu), ""),
 		stack:    s,
 		events:   make(chan tun.Event, 4),
-		incoming: make(chan *buffer.View, 256),
+		incoming: make(chan *buffer.View, 1024),
 		done:     make(chan struct{}),
 		mtu:      mtu,
 		hasV4:    wantV4,
@@ -242,16 +248,31 @@ func toFullAddr(ap netip.AddrPort) (tcpip.FullAddress, tcpip.NetworkProtocolNumb
 }
 
 func (nt *NetTUN) DialTCP(ctx context.Context, dst netip.AddrPort) (net.Conn, error) {
+	select {
+	case <-nt.done:
+		return nil, net.ErrClosed
+	default:
+	}
 	fa, proto := toFullAddr(dst)
 	return gonet.DialContextTCP(ctx, nt.stack, fa, proto)
 }
 
 func (nt *NetTUN) DialUDP(dst netip.AddrPort) (*gonet.UDPConn, error) {
+	select {
+	case <-nt.done:
+		return nil, net.ErrClosed
+	default:
+	}
 	fa, proto := toFullAddr(dst)
 	return gonet.DialUDP(nt.stack, nil, &fa, proto)
 }
 
 func (nt *NetTUN) ListenUDP() (*gonet.UDPConn, error) {
+	select {
+	case <-nt.done:
+		return nil, net.ErrClosed
+	default:
+	}
 	proto := ipv4.ProtocolNumber
 	if !nt.hasV4 && nt.hasV6 {
 		proto = ipv6.ProtocolNumber

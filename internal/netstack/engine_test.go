@@ -14,6 +14,8 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -424,4 +426,113 @@ func socks5UDPEcho(t *testing.T, proxyPort int, user, pass, targetHost string, t
 		t.Fatal(err)
 	}
 	return string(buf[10:n])
+}
+
+func makeMockTCPDNSDialer(counter *atomic.Int32, answerIP [4]byte, delay time.Duration) DialFunc {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			var lenBuf [2]byte
+			if _, err := io.ReadFull(c2, lenBuf[:]); err != nil {
+				return
+			}
+			qLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+			q := make([]byte, qLen)
+			if _, err := io.ReadFull(c2, q); err != nil || qLen < 12 {
+				return
+			}
+			counter.Add(1)
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			resp := make([]byte, 0, qLen+16)
+			resp = append(resp, q[0], q[1], 0x81, 0x80, q[4], q[5], 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+			resp = append(resp, q[12:]...)
+			resp = append(resp, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04)
+			resp = append(resp, answerIP[0], answerIP[1], answerIP[2], answerIP[3])
+			framed := make([]byte, 2+len(resp))
+			binary.BigEndian.PutUint16(framed[:2], uint16(len(resp)))
+			copy(framed[2:], resp)
+			_, _ = c2.Write(framed)
+		}()
+		return c1, nil
+	}
+}
+
+func TestSharedDNSCachePublicSharingIsolationAndSingleflight(t *testing.T) {
+	var pubQueries atomic.Int32
+	rPub1 := NewResolver("1.1.1.1", "tcp", makeMockTCPDNSDialer(&pubQueries, [4]byte{93, 184, 216, 34}, 25*time.Millisecond))
+	rPub2 := NewResolver("1.1.1.1", "tcp", makeMockTCPDNSDialer(&pubQueries, [4]byte{93, 184, 216, 34}, 0))
+
+	// 1. Concurrent singleflight across 12 goroutines -> exactly 1 upstream query
+	const host = "shared-cache-unit.wgproxy.invalid"
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			addrs, err := rPub1.Resolve(ctx, host, "ipv4_only")
+			if err != nil || len(addrs) != 1 || addrs[0].String() != "93.184.216.34" {
+				t.Errorf("unexpected singleflight result: %v %v", addrs, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := pubQueries.Load(); got != 1 {
+		t.Fatalf("expected 1 singleflight query, got %d", got)
+	}
+
+	// 2. Second tunnel's Resolver pointing at public 1.1.1.1 hits the shared cache immediately (0 new queries)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	addrs2, err := rPub2.Resolve(ctx, host, "ipv4_only")
+	if err != nil || len(addrs2) != 1 || addrs2[0].String() != "93.184.216.34" {
+		t.Fatalf("unexpected shared cache hit result: %v %v", addrs2, err)
+	}
+	if got := pubQueries.Load(); got != 1 {
+		t.Fatalf("expected second public resolver to reuse shared cache (1 query total), got %d", got)
+	}
+
+	// 3. Stale-while-revalidate serves stale IP immediately and refreshes asynchronously
+	cacheKey := rPub2.scope + "|ipv4_only|" + host
+	sharedDNS.mu.Lock()
+	ent := sharedDNS.entries[cacheKey]
+	ent.expires = time.Now().Add(-1 * time.Second)
+	ent.staleUntil = time.Now().Add(5 * time.Minute)
+	sharedDNS.entries[cacheKey] = ent
+	sharedDNS.mu.Unlock()
+
+	var refreshQueries atomic.Int32
+	rPub3 := NewResolver("1.1.1.1", "tcp", makeMockTCPDNSDialer(&refreshQueries, [4]byte{93, 184, 216, 99}, 10*time.Millisecond))
+	staleAddrs, err := rPub3.Resolve(ctx, host, "ipv4_only")
+	if err != nil || len(staleAddrs) != 1 || staleAddrs[0].String() != "93.184.216.34" {
+		t.Fatalf("expected immediate stale hit 93.184.216.34, got %v %v", staleAddrs, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if refreshQueries.Load() >= 1 {
+			addrsFresh, isFresh, _ := sharedDNS.get(cacheKey, time.Now())
+			if isFresh && len(addrsFresh) == 1 && addrsFresh[0].String() == "93.184.216.99" {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	refreshed, err := rPub3.Resolve(ctx, host, "ipv4_only")
+	if err != nil || len(refreshed) != 1 || refreshed[0].String() != "93.184.216.99" {
+		t.Fatalf("expected background refreshed IP 93.184.216.99, got %v %v", refreshed, err)
+	}
+
+	// 4. Private resolver IPs (e.g. 10.77.0.1) remain isolated per tunnel instance
+	var privQ1, privQ2 atomic.Int32
+	rPriv1 := NewResolver("10.77.0.1", "tcp", makeMockTCPDNSDialer(&privQ1, [4]byte{10, 0, 0, 11}, 0))
+	rPriv2 := NewResolver("10.77.0.1", "tcp", makeMockTCPDNSDialer(&privQ2, [4]byte{10, 0, 0, 22}, 0))
+	a1, err1 := rPriv1.Resolve(ctx, "internal.corp", "ipv4_only")
+	a2, err2 := rPriv2.Resolve(ctx, "internal.corp", "ipv4_only")
+	if err1 != nil || err2 != nil || a1[0].String() != "10.0.0.11" || a2[0].String() != "10.0.0.22" {
+		t.Fatalf("private DNS isolation failed: a1=%v (%v), a2=%v (%v)", a1, err1, a2, err2)
+	}
 }

@@ -66,6 +66,8 @@ func (b *DirectBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 
 	v4, err4 := net.ListenUDP("udp4", &net.UDPAddr{Port: int(port)})
 	if err4 == nil {
+		_ = v4.SetReadBuffer(2 * 1024 * 1024)
+		_ = v4.SetWriteBuffer(2 * 1024 * 1024)
 		b.v4 = v4
 		actualPort = uint16(v4.LocalAddr().(*net.UDPAddr).Port)
 		fns = append(fns, b.makeReceive(v4))
@@ -80,6 +82,8 @@ func (b *DirectBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		v6, err6 = net.ListenUDP("udp6", &net.UDPAddr{Port: 0})
 	}
 	if err6 == nil {
+		_ = v6.SetReadBuffer(2 * 1024 * 1024)
+		_ = v6.SetWriteBuffer(2 * 1024 * 1024)
 		b.v6 = v6
 		if actualPort == 0 {
 			actualPort = uint16(v6.LocalAddr().(*net.UDPAddr).Port)

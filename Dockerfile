@@ -30,7 +30,7 @@ LABEL org.opencontainers.image.title="WireGuard to Proxy" \
       org.opencontainers.image.description="Ultra-low-memory on-demand WireGuard to SOCKS5/HTTP proxy manager" \
       org.opencontainers.image.licenses="MIT"
 
-ENV GOGC=35 \
+ENV GOGC=100 \
     WGPROXY_DATA_DIR=/data \
     WGPROXY_WEBUI_PORT=8080
 
