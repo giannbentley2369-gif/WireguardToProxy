@@ -89,6 +89,7 @@ type activeStack struct {
 	nt       *NetTUN
 	resolver *Resolver
 	strategy string
+	bornAt   time.Time
 }
 
 func (a *activeStack) Close() {
@@ -372,6 +373,57 @@ func (tl *TunnelListener) ReapIfIdle(now time.Time) bool {
 	return false
 }
 
+// IdleCandidate reports whether the tunnel is currently awake with zero active connections and eligible for LRU sleep.
+func (tl *TunnelListener) IdleCandidate() (bool, time.Time) {
+	cfg := tl.getConfig()
+	if cfg.IdleTimeout <= 0 {
+		return false, time.Time{}
+	}
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	if tl.live != nil && !tl.waking && tl.activeConns == 0 && tl.ephemeralConns == 0 {
+		return true, tl.lastActivity
+	}
+	return false, time.Time{}
+}
+
+// ForceSleepIfIdle puts an idle awake tunnel back to standby immediately if it still has zero active connections.
+func (tl *TunnelListener) ForceSleepIfIdle() bool {
+	var toClose *activeStack
+	tl.mu.Lock()
+	if tl.live != nil && !tl.waking && tl.activeConns == 0 && tl.ephemeralConns == 0 {
+		toClose = tl.live
+		tl.live = nil
+		tl.hadRealTraffic = false
+	}
+	tl.mu.Unlock()
+	if toClose != nil {
+		toClose.Close()
+		return true
+	}
+	return false
+}
+
+// InvalidateStack tears down a specific aged WireGuard stack if it failed to pass traffic and has no active streams.
+func (tl *TunnelListener) InvalidateStack(bad *activeStack) bool {
+	if bad == nil {
+		return false
+	}
+	var toClose *activeStack
+	tl.mu.Lock()
+	if tl.live == bad && !tl.waking && tl.activeConns == 0 && tl.ephemeralConns == 0 {
+		toClose = tl.live
+		tl.live = nil
+		tl.hadRealTraffic = false
+	}
+	tl.mu.Unlock()
+	if toClose != nil {
+		toClose.Close()
+		return true
+	}
+	return false
+}
+
 func (tl *TunnelListener) Stop() {
 	tl.mu.Lock()
 	if tl.closed {
@@ -515,6 +567,7 @@ func (tl *TunnelListener) bringUp(ctx context.Context, cfg EngineConfig, bootstr
 		nt:       nt,
 		resolver: NewResolver(dnsServer, "udp", tunnelDial),
 		strategy: ResolveStrategy(tl.Conf),
+		bornAt:   time.Now(),
 	}, nil
 }
 
@@ -545,10 +598,27 @@ func (tl *TunnelListener) DialTarget(ctx context.Context, host string, port int,
 		return c, func() {}, err
 	}
 
+	conn, releaseFn, badStack, stackAge, err := tl.dialTunnelOnce(ctx, host, port, ephemeral)
+	if err == nil {
+		return conn, releaseFn, nil
+	}
+	// Self-heal aged warm tunnels whose WireGuard peer session was dropped/evicted upstream.
+	if stackAge > 12*time.Second && ctx.Err() == nil && tl.InvalidateStack(badStack) {
+		conn2, releaseFn2, _, _, err2 := tl.dialTunnelOnce(ctx, host, port, ephemeral)
+		if err2 == nil {
+			return conn2, releaseFn2, nil
+		}
+		return nil, nil, err2
+	}
+	return nil, nil, err
+}
+
+func (tl *TunnelListener) dialTunnelOnce(ctx context.Context, host string, port int, ephemeral bool) (net.Conn, func(), *activeStack, time.Duration, error) {
 	st, err := tl.Acquire(ctx, ephemeral)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, 0, err
 	}
+	age := time.Since(st.bornAt)
 	released := false
 	releaseFn := func() {
 		if !released {
@@ -557,19 +627,21 @@ func (tl *TunnelListener) DialTarget(ctx context.Context, host string, port int,
 		}
 	}
 
-	addrs, err := st.resolver.Resolve(ctx, host, st.strategy)
+	rctx, rcancel := context.WithTimeout(ctx, 6*time.Second)
+	addrs, err := st.resolver.Resolve(rctx, host, st.strategy)
+	rcancel()
 	if err != nil {
 		releaseFn()
-		return nil, nil, err
+		return nil, nil, st, age, err
 	}
 
 	var firstErr error
 	for _, ip := range addrs {
-		dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		conn, err := st.nt.DialTCP(dctx, netip.AddrPortFrom(ip, uint16(port)))
 		cancel()
 		if err == nil {
-			return conn, releaseFn, nil
+			return conn, releaseFn, st, age, nil
 		}
 		if firstErr == nil {
 			firstErr = err
@@ -579,5 +651,5 @@ func (tl *TunnelListener) DialTarget(ctx context.Context, host string, port int,
 	if firstErr == nil {
 		firstErr = errors.New("no reachable address")
 	}
-	return nil, nil, firstErr
+	return nil, nil, st, age, firstErr
 }

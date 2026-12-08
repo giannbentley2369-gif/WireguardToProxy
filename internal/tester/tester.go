@@ -113,7 +113,7 @@ func CheckProxy(ctx context.Context, proxyID int64, host string, port int, passw
 
 	resp, err := client.Do(req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "Timeout") {
+		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timeout") {
 			return CheckResult{OK: false, Error: fmt.Sprintf("timed out after %gs", timeout.Seconds())}
 		}
 		if strings.Contains(err.Error(), "SOCKS5 request refused") {
@@ -319,9 +319,9 @@ func (t *Tester) testRows(ctx context.Context, rows []db.ProxyRow, s settings.Se
 	if conc < 1 {
 		conc = 1
 	}
-	// Cap simultaneous ephemeral tunnel wakes softly during bulk runs so peak RAM stays tiny even if user set concurrency=100!
-	if len(rows) > 16 && conc > 12 {
-		conc = 12
+	// Cap simultaneous ephemeral tunnel wakes softly during bulk runs so peak RAM stays tiny and provider gateways aren't burst-throttled.
+	if len(rows) > 16 && conc > 8 {
+		conc = 8
 	}
 	sem := make(chan struct{}, conc)
 	var mu sync.Mutex
@@ -340,6 +340,13 @@ func (t *Tester) testRows(ctx context.Context, rows []db.ProxyRow, s settings.Se
 				return
 			}
 			res := CheckProxy(ctx, r.ID, t.host, r.Port, s.ProxyPassword, s.TestURL, timeout, t.userAgent)
+			if !res.OK && ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+				case <-time.After(300 * time.Millisecond):
+					res = CheckProxy(ctx, r.ID, t.host, r.Port, s.ProxyPassword, s.TestURL, timeout, t.userAgent)
+				}
+			}
 			<-sem
 
 			t.storeResult(r, res)

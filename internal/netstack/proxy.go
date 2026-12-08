@@ -13,7 +13,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+)
+
+const (
+	pipeIdleTimeout      = 10 * time.Minute
+	pipeHalfCloseTimeout = 10 * time.Second
 )
 
 var copyBufPool = sync.Pool{
@@ -23,16 +29,40 @@ var copyBufPool = sync.Pool{
 	},
 }
 
+func copyWithIdleTimeout(dst, src net.Conn, buf []byte, halfClosed *atomic.Bool) {
+	for {
+		readWait := pipeIdleTimeout
+		if halfClosed.Load() {
+			readWait = pipeHalfCloseTimeout
+		}
+		_ = src.SetReadDeadline(time.Now().Add(readWait))
+		nr, er := src.Read(buf)
+		if nr > 0 {
+			_ = dst.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+			nw, ew := dst.Write(buf[:nr])
+			if ew != nil || nw != nr {
+				break
+			}
+		}
+		if er != nil {
+			break
+		}
+	}
+}
+
 func bidirectionalPipe(a, b net.Conn) {
 	var wg sync.WaitGroup
+	var halfClosed atomic.Bool
 	wg.Add(2)
 	copyOne := func(dst, src net.Conn) {
 		defer wg.Done()
 		bufPtr := copyBufPool.Get().(*[]byte)
 		defer copyBufPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(dst, src, *bufPtr)
+		copyWithIdleTimeout(dst, src, *bufPtr, &halfClosed)
+		halfClosed.Store(true)
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
+			_ = dst.SetReadDeadline(time.Now().Add(pipeHalfCloseTimeout))
 		} else {
 			_ = dst.Close()
 		}
@@ -51,6 +81,13 @@ type bufferedConn struct {
 
 func (bc *bufferedConn) Read(p []byte) (int, error) {
 	return bc.r.Read(p)
+}
+
+func (bc *bufferedConn) CloseWrite() error {
+	if cw, ok := bc.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return bc.Conn.Close()
 }
 
 func (tl *TunnelListener) acceptLoop() {

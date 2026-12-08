@@ -536,3 +536,58 @@ func TestSharedDNSCachePublicSharingIsolationAndSingleflight(t *testing.T) {
 		t.Fatalf("private DNS isolation failed: a1=%v (%v), a2=%v (%v)", a1, err1, a2, err2)
 	}
 }
+
+func TestBidirectionalPipeHalfCloseDoesNotHang(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// Remote peer accepts TCP and reads, but never closes or sends FIN!
+	remoteLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteLn.Close()
+	remoteHold := make(chan struct{})
+	defer close(remoteHold)
+	go func() {
+		rc, err := remoteLn.Accept()
+		if err != nil {
+			return
+		}
+		defer rc.Close()
+		_, _ = io.Copy(io.Discard, rc)
+		<-remoteHold // never sends FIN on its own
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		srvSide, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		remConn, err := net.Dial("tcp4", remoteLn.Addr().String())
+		if err != nil {
+			_ = srvSide.Close()
+			return
+		}
+		bc := &bufferedConn{Conn: srvSide, r: bufio.NewReader(srvSide)}
+		bidirectionalPipe(bc, remConn)
+		close(done)
+	}()
+
+	cli, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = cli.Write([]byte("ping"))
+	_ = cli.Close() // Client disconnects while remote never sends FIN
+
+	select {
+	case <-done:
+	case <-time.After(pipeHalfCloseTimeout + 4*time.Second):
+		t.Fatal("bidirectionalPipe hung after client disconnect with non-FIN remote")
+	}
+}

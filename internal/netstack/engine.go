@@ -241,6 +241,8 @@ func (e *Engine) runLoop(ctx context.Context) {
 	}
 }
 
+const maxIdleAwakeTunnels = 20
+
 func (e *Engine) reapIdle(now time.Time) {
 	e.mu.Lock()
 	list := make([]*TunnelListener, 0, len(e.listeners))
@@ -249,8 +251,28 @@ func (e *Engine) reapIdle(now time.Time) {
 	}
 	e.mu.Unlock()
 
+	type idleItem struct {
+		tl   *TunnelListener
+		last time.Time
+	}
+	var warmIdle []idleItem
 	for _, tl := range list {
 		_ = tl.ReapIfIdle(now)
+		if ok, last := tl.IdleCandidate(); ok {
+			warmIdle = append(warmIdle, idleItem{tl: tl, last: last})
+		}
+	}
+
+	// Keep up to maxIdleAwakeTunnels most-recently-used idle tunnels warm; put older bulk-woken idle tunnels to sleep
+	// so provider concurrent-session caps are never exceeded after bulk proxy tests.
+	if len(warmIdle) > maxIdleAwakeTunnels {
+		sort.Slice(warmIdle, func(i, j int) bool {
+			return warmIdle[i].last.Before(warmIdle[j].last)
+		})
+		excess := len(warmIdle) - maxIdleAwakeTunnels
+		for i := 0; i < excess; i++ {
+			_ = warmIdle[i].tl.ForceSleepIfIdle()
+		}
 	}
 	e.refreshSummary()
 }
